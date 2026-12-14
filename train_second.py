@@ -391,11 +391,14 @@ def main(config_path):
 
                 d_gt = s2s_attn_mono.sum(axis=-1).detach()
 
-                # compute reference styles
-                if multispeaker and epoch >= diff_epoch:
+                # compute reference styles (SLM adversarial training reads them too,
+                # so they are needed from joint_epoch on even with diffusion off)
+                if multispeaker and (epoch >= diff_epoch or epoch >= joint_epoch):
                     ref_ss = model.style_encoder(ref_mels.unsqueeze(1))
-                    if s is not None and torch.isnan(s).any():
-                        print("NaN detected in s after s = model.style_encoder(")
+                    if torch.isnan(ref_ss).any():
+                        print(
+                            "NaN detected in ref_ss after ref_ss = model.style_encoder("
+                        )
                         import sys
 
                         sys.exit(1)
