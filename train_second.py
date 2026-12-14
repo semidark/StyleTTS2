@@ -252,8 +252,14 @@ def main(config_path):
         _ = [model[key].train() for key in model]
 
         # Initialize predictor_encoder from trained style_encoder
-        # (predictor_encoder is not trained in Stage 1)
-        model.predictor_encoder = copy.deepcopy(model.style_encoder)
+        # (predictor_encoder is not trained in Stage 1). When continuing from a
+        # Stage 2 checkpoint, whose predictor_encoder is trained, keep it
+        # instead: a Stage 1 checkpoint carries an untrained one too, so the
+        # checkpoint cannot tell, and the config has to say.
+        if config.get("keep_predictor_encoder", False):
+            print("Keeping the checkpoint's own predictor_encoder")
+        else:
+            model.predictor_encoder = copy.deepcopy(model.style_encoder)
 
     # DP — must happen AFTER load_checkpoint so state dict keys match
     # (DataParallel adds 'module.' prefix which breaks strict=False loading)
