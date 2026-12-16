@@ -190,6 +190,8 @@ def main(config_path):
             start_epoch = 0
             iters = 0
 
+    freeze_pitch_extractor(model.pitch_extractor, F0_path)
+
     # in case not distributed
     try:
         n_down = model.text_aligner.module.n_down

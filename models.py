@@ -5,6 +5,7 @@ import os.path as osp
 
 import copy
 import math
+import types
 
 import numpy as np
 import torch
@@ -727,6 +728,30 @@ def load_F0_models(path):
     _ = F0_model.train()
 
     return F0_model
+
+
+def freeze_pitch_extractor(pitch_extractor, path):
+    """Give the pitch extractor its pretrained state and hold it in eval mode.
+
+    `pitch_extractor` may be wrapped (DataParallel, accelerate); `path` is the
+    pretrained model's, as for `load_F0_models`. Call it after loading a checkpoint.
+    """
+    # The pitch extractor is never trained, but the training scripts put every
+    # module in train mode, so its batch norm normalizes each batch by that
+    # batch's own statistics, and overwrites its running statistics with them,
+    # which then go into every checkpoint. Its weights never change, so loading
+    # the pretrained state back restores exactly what it was trained to compute.
+    #
+    # Its forward pass runs without gradients: nothing needs them, and cuDNN
+    # cannot run its LSTM's backward pass in eval mode.
+    module = getattr(pitch_extractor, "module", pitch_extractor)
+    module.load_state_dict(load_F0_models(path).state_dict())
+    pitch_extractor.train = types.MethodType(
+        lambda self, mode=True: nn.Module.train(self, False), pitch_extractor
+    )
+    pitch_extractor.eval()
+    pitch_extractor.forward = torch.no_grad()(pitch_extractor.forward)
+    return pitch_extractor
 
 
 def load_ASR_models(ASR_MODEL_PATH, ASR_MODEL_CONFIG):

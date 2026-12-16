@@ -255,6 +255,8 @@ def main(config_path):
         # (predictor_encoder is not trained in Stage 1)
         model.predictor_encoder = copy.deepcopy(model.style_encoder)
 
+    freeze_pitch_extractor(model.pitch_extractor, F0_path)
+
     # DP — must happen AFTER load_checkpoint so state dict keys match
     # (DataParallel adds 'module.' prefix which breaks strict=False loading)
     for key in model:
