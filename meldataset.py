@@ -82,6 +82,13 @@ class FilePathDataset(torch.utils.data.Dataset):
         idx = 1 if ".wav" in tl[0].split("|")[0] else 0
         self.ptexts = [t.split("|")[idx] for t in tl]
         self.ptexts = [t for t in self.ptexts if len(self.text_cleaner(t)) <= 510]
+        # The OOD text is drawn uniformly from those at least min_length long.
+        self.ptexts = [t for t in self.ptexts if len(t) >= min_length]
+        if not self.ptexts:
+            raise ValueError(
+                "no OOD text in %s is at least min_length (%d) characters long"
+                % (OOD_data, min_length)
+            )
 
         self.root_path = root_path
 
@@ -106,17 +113,13 @@ class FilePathDataset(torch.utils.data.Dataset):
 
         # get OOD text
 
-        ps = ""
+        ps = self.ptexts[np.random.randint(0, len(self.ptexts))]
 
-        while len(ps) < self.min_length:
-            rand_idx = np.random.randint(0, len(self.ptexts) - 1)
-            ps = self.ptexts[rand_idx]
+        text = self.text_cleaner(ps)
+        text.insert(0, 0)
+        text.append(0)
 
-            text = self.text_cleaner(ps)
-            text.insert(0, 0)
-            text.append(0)
-
-            ref_text = torch.LongTensor(text)
+        ref_text = torch.LongTensor(text)
 
         return (
             speaker_id,
