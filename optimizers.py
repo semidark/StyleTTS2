@@ -24,8 +24,8 @@ class MultiOptimizer:
         for key, val in state_dict:
             try:
                 self.optimizers[key].load_state_dict(val)
-            except:
-                print("Unloaded %s" % key)
+            except Exception as e:
+                print("Unloaded %s: %r" % (key, e))
 
     def step(self, key=None, scaler=None):
         keys = [key] if key is not None else self.keys

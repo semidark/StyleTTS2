@@ -190,11 +190,11 @@ def main(config_path):
             start_epoch = 0
             iters = 0
 
-    # in case not distributed
-    try:
-        n_down = model.text_aligner.module.n_down
-    except:
-        n_down = model.text_aligner.n_down
+    # the text aligner under however many wrappers (DistributedDataParallel when distributed, none otherwise)
+    aligner = model.text_aligner
+    while hasattr(aligner, "module"):
+        aligner = aligner.module
+    n_down = aligner.n_down
 
     # wrapped losses for compatibility with mixed precision
     stft_loss = MultiResolutionSTFTLoss().to(device)
