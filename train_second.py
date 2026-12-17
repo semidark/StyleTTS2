@@ -365,7 +365,8 @@ def main(config_path):
                     s2s_attn = s2s_attn.transpose(-1, -2)
                     s2s_attn = s2s_attn[..., 1:]
                     s2s_attn = s2s_attn.transpose(-1, -2)
-                except:
+                except Exception as e:
+                    logger.warning("Skipping a batch, its alignment failed: %r", e)
                     continue
 
                 mask_ST = mask_from_lens(
