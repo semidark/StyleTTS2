@@ -167,9 +167,9 @@ class SLMAdversarialLoss(torch.nn.Module):
             ]
             wav.append(torch.from_numpy(y).to(ref_text.device))
 
-            if len(wav) >= self.batch_percentage * len(
-                waves
-            ):  # prevent OOM due to longer lengths
+            # prevent OOM due to longer lengths; but at least two clips, which the
+            # adversary needs: at the default 0.5, a batch of two would otherwise stop at one
+            if len(wav) >= max(2, self.batch_percentage * len(waves)):
                 break
 
         if len(sp) <= 1:
