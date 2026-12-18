@@ -104,6 +104,15 @@ def main(config_path):
     loss_params = Munch(config["loss_params"])
     diff_epoch = loss_params.diff_epoch
     joint_epoch = loss_params.joint_epoch
+    # Micro-batches: load batches of `batch_size` and train each as micro-batches of
+    # `micro_batch_size`, accumulating their gradients into one optimizer step, for a
+    # batch that does not fit in memory. Each micro-batch is cropped to the length the
+    # whole batch would be, its shortest clip's, and the losses logged and validated are
+    # the whole batch's, so the run looks as it would at `batch_size` (0: off).
+    micro_batch_size = config.get("micro_batch_size", 0)
+    if micro_batch_size and batch_size % micro_batch_size:
+        raise ValueError("micro_batch_size must divide batch_size")
+    grad_accum = batch_size // micro_batch_size if micro_batch_size else 1
 
     optimizer_params = Munch(config["optimizer_params"])
 
@@ -331,8 +340,91 @@ def main(config_path):
     _ = [model[key].train() for key in model]
     # ─────────────────────────────────────────────────────────────────────────
 
+    # Each update phase of a step (the waveform discriminators, the generator, the SLM
+    # adversary's generator and its discriminator) begins by clearing every gradient,
+    # and the generator's backward also writes into the discriminators' parameters. So
+    # with accumulation each phase keeps a gradient sum of its own, over the modules it
+    # steps, taken out of the parameters between its backward passes so that no other
+    # phase's clearing reaches it.
+    phase_keys = {
+        "d": ["msd", "mpd"],
+        "g": [
+            "bert_encoder",
+            "bert",
+            "predictor",
+            "predictor_encoder",
+            "diffusion",
+            "style_encoder",
+            "decoder",
+        ],
+        "lm": ["bert_encoder", "bert", "predictor", "diffusion"],
+        "wd": ["wd"],
+    }
+    phase_sums = {}
+
+    def phase_begin(phase):
+        """Clear every gradient; with accumulation, put back `phase`'s running sum."""
+        optimizer.zero_grad()
+        if grad_accum > 1:
+            for param, grad in phase_sums.get(phase, {}).items():
+                param.grad = grad
+
+    def phase_end(phase, *, stepped):
+        """With accumulation, take `phase`'s gradients out of the parameters to keep
+        for its next backward, or drop them once the phase has stepped."""
+        if grad_accum > 1:
+            params = [
+                q
+                for key in phase_keys[phase]
+                for q in model[key].parameters()
+                if q.grad is not None
+            ]
+            phase_sums[phase] = {} if stepped else {q: q.grad for q in params}
+            for q in params:
+                q.grad = None
+
+    def micro_batches(loader):
+        """(batch, shortest, share) for each batch of `loader`: with micro-batches, each
+        batch split into them, every one trimmed to its own longest text and mel as a
+        batch of its size is padded, with the whole batch's shortest mel length for the
+        crop, and its share of the whole batch's clips for averaging losses; otherwise
+        each batch as it is, with None and 1."""
+        for batch in loader:
+            if not micro_batch_size:
+                yield batch, None, 1.0
+                continue
+            (
+                waves,
+                texts,
+                input_lengths,
+                ref_texts,
+                ref_lengths,
+                mels,
+                mel_lengths,
+                ref_mels,
+            ) = batch
+            shortest = mel_lengths.min()
+            for k in range(0, len(waves), micro_batch_size):
+                m = slice(k, k + micro_batch_size)
+                yield (
+                    waves[m],
+                    texts[m, : int(input_lengths[m].max())],
+                    input_lengths[m],
+                    ref_texts[m, : int(ref_lengths[m].max())],
+                    ref_lengths[m],
+                    mels[m, :, : int(mel_lengths[m].max())],
+                    mel_lengths[m],
+                    ref_mels[m],
+                ), shortest, len(waves[m]) / len(waves)
+
+    # The losses logged for a batch: with micro-batches, each micro-batch's weighted by
+    # its share of the batch, so the log shows the whole batch's.
+    logged = {}
+
+
     for epoch in range(start_epoch, epochs):
         running_loss = 0
+        phase_sums.clear()
         start_time = time.time()
 
         _ = [model[key].eval() for key in model]
@@ -342,7 +434,9 @@ def main(config_path):
         if epoch >= joint_epoch:
             start_ds = True
 
-        for i, batch in enumerate(train_dataloader):
+        for i, (batch, shortest, share) in enumerate(micro_batches(train_dataloader)):
+            # the last batch of an accumulation, when the optimizers step
+            update = (i + 1) % grad_accum == 0
             waves = batch[0]
             batch = [b.to(device) for b in batch[1:]]
             (
@@ -494,8 +588,10 @@ def main(config_path):
 
                 sys.exit(1)
 
-            mel_len = min(int(mel_input_length.min().item() / 2 - 1), max_len // 2)
-            mel_len_st = int(mel_input_length.min().item() / 2 - 1)
+            if shortest is None:
+                shortest = mel_input_length.min()
+            mel_len = min(int(shortest.item() / 2 - 1), max_len // 2)
+            mel_len_st = int(shortest.item() / 2 - 1)
             en = []
             gt = []
             st = []
@@ -561,16 +657,18 @@ def main(config_path):
             loss_norm_rec = F.smooth_l1_loss(N_real, N_fake)
 
             if start_ds:
-                optimizer.zero_grad()
+                phase_begin("d")
                 d_loss = dl(wav.detach(), y_rec.detach()).mean()
-                d_loss.backward()
-                optimizer.step("msd")
-                optimizer.step("mpd")
+                (d_loss / grad_accum).backward()
+                if update:
+                    optimizer.step("msd")
+                    optimizer.step("mpd")
+                phase_end("d", stepped=update)
             else:
                 d_loss = 0
 
             # generator loss
-            optimizer.zero_grad()
+            phase_begin("g")
 
             loss_mel = stft_loss(y_rec, wav)
             if loss_mel is not None and torch.isnan(loss_mel).any():
@@ -616,21 +714,24 @@ def main(config_path):
                 + loss_params.lambda_diff * loss_diff
             )
 
-            running_loss += loss_mel.item()
-            g_loss.backward()
+            running_loss += loss_mel.item() * share
+            (g_loss / grad_accum).backward()
 
-            optimizer.step("bert_encoder")
-            optimizer.step("bert")
-            optimizer.step("predictor")
-            optimizer.step("predictor_encoder")
+            if update:
+                optimizer.step("bert_encoder")
+                optimizer.step("bert")
+                optimizer.step("predictor")
+                optimizer.step("predictor_encoder")
 
-            if epoch >= diff_epoch:
-                optimizer.step("diffusion")
+                if epoch >= diff_epoch:
+                    optimizer.step("diffusion")
+
+                if epoch >= joint_epoch:
+                    optimizer.step("style_encoder")
+                    optimizer.step("decoder")
+            phase_end("g", stepped=update)
 
             if epoch >= joint_epoch:
-                optimizer.step("style_encoder")
-                optimizer.step("decoder")
-
                 # randomly pick whether to use in-distribution text
                 if np.random.rand() < 0.5:
                     use_ind = True
@@ -642,7 +743,9 @@ def main(config_path):
                     ref_texts = texts
 
                 slm_out = slmadv(
-                    i,
+                    # its discriminator updates every few optimizer steps, counted in
+                    # steps
+                    i // grad_accum,
                     y_rec_gt,
                     y_rec_gt_pred,
                     waves,
@@ -660,93 +763,116 @@ def main(config_path):
                 d_loss_slm, loss_gen_lm, y_pred = slm_out
 
                 # SLM generator loss
-                optimizer.zero_grad()
-                loss_gen_lm.backward()
+                phase_begin("lm")
+                (loss_gen_lm / grad_accum).backward()
 
-                # compute the gradient norm
-                total_norm = {}
-                for key in model.keys():
-                    total_norm[key] = 0
-                    parameters = [
-                        p
-                        for p in model[key].parameters()
-                        if p.grad is not None and p.requires_grad
-                    ]
-                    for p in parameters:
-                        param_norm = p.grad.detach().data.norm(2)
-                        total_norm[key] += param_norm.item() ** 2
-                    total_norm[key] = total_norm[key] ** 0.5
-
-                # gradient scaling
-                if total_norm["predictor"] > slmadv_params.thresh:
+                if update:
+                    # compute the gradient norm
+                    total_norm = {}
                     for key in model.keys():
-                        for p in model[key].parameters():
-                            if p.grad is not None:
-                                p.grad *= 1 / total_norm["predictor"]
+                        total_norm[key] = 0
+                        parameters = [
+                            p
+                            for p in model[key].parameters()
+                            if p.grad is not None and p.requires_grad
+                        ]
+                        for p in parameters:
+                            param_norm = p.grad.detach().data.norm(2)
+                            total_norm[key] += param_norm.item() ** 2
+                        total_norm[key] = total_norm[key] ** 0.5
 
-                for p in model.predictor.duration_proj.parameters():
-                    if p.grad is not None:
-                        p.grad *= slmadv_params.scale
+                    # gradient scaling
+                    if total_norm["predictor"] > slmadv_params.thresh:
+                        for key in model.keys():
+                            for p in model[key].parameters():
+                                if p.grad is not None:
+                                    p.grad *= 1 / total_norm["predictor"]
 
-                for p in model.predictor.lstm.parameters():
-                    if p.grad is not None:
-                        p.grad *= slmadv_params.scale
+                    for p in model.predictor.duration_proj.parameters():
+                        if p.grad is not None:
+                            p.grad *= slmadv_params.scale
 
-                for p in model.diffusion.parameters():
-                    if p.grad is not None:
-                        p.grad *= slmadv_params.scale
+                    for p in model.predictor.lstm.parameters():
+                        if p.grad is not None:
+                            p.grad *= slmadv_params.scale
 
-                optimizer.step("bert_encoder")
-                optimizer.step("bert")
-                optimizer.step("predictor")
-                optimizer.step("diffusion")
+                    for p in model.diffusion.parameters():
+                        if p.grad is not None:
+                            p.grad *= slmadv_params.scale
+
+                    optimizer.step("bert_encoder")
+                    optimizer.step("bert")
+                    optimizer.step("predictor")
+                    optimizer.step("diffusion")
+                phase_end("lm", stepped=update)
 
                 # SLM discriminator loss
                 if d_loss_slm != 0:
-                    optimizer.zero_grad()
-                    d_loss_slm.backward(retain_graph=True)
-                    optimizer.step("wd")
+                    phase_begin("wd")
+                    (d_loss_slm / grad_accum).backward(retain_graph=True)
+                    if update:
+                        optimizer.step("wd")
+                    phase_end("wd", stepped=update)
 
             else:
                 d_loss_slm, loss_gen_lm = 0, 0
 
+            for name, value in (
+                ("d_loss", d_loss),
+                ("loss_dur", loss_dur),
+                ("loss_ce", loss_ce),
+                ("loss_norm_rec", loss_norm_rec),
+                ("loss_F0_rec", loss_F0_rec),
+                ("loss_lm", loss_lm),
+                ("loss_gen_all", loss_gen_all),
+                ("loss_sty", loss_sty),
+                ("loss_diff", loss_diff),
+                ("d_loss_slm", d_loss_slm),
+                ("loss_gen_lm", loss_gen_lm),
+            ):
+                logged[name] = logged.get(name, 0.0) + float(value) * share
+            if not update:
+                continue
+            batch_losses = Munch(logged)
+            logged.clear()
+
             iters = iters + 1
 
-            if (i + 1) % log_interval == 0:
+            if ((i + 1) // grad_accum) % log_interval == 0:
                 logger.info(
                     "Epoch [%d/%d], Step [%d/%d], Loss: %.5f, Disc Loss: %.5f, Dur Loss: %.5f, CE Loss: %.5f, Norm Loss: %.5f, F0 Loss: %.5f, LM Loss: %.5f, Gen Loss: %.5f, Sty Loss: %.5f, Diff Loss: %.5f, DiscLM Loss: %.5f, GenLM Loss: %.5f"
                     % (
                         epoch + 1,
                         epochs,
-                        i + 1,
-                        len(train_list) // batch_size,
+                        (i + 1) // grad_accum,
+                        len(train_dataloader),
                         running_loss / log_interval,
-                        d_loss,
-                        loss_dur,
-                        loss_ce,
-                        loss_norm_rec,
-                        loss_F0_rec,
-                        loss_lm,
-                        loss_gen_all,
-                        loss_sty,
-                        loss_diff,
-                        d_loss_slm,
-                        loss_gen_lm,
+                        batch_losses.d_loss,
+                        batch_losses.loss_dur,
+                        batch_losses.loss_ce,
+                        batch_losses.loss_norm_rec,
+                        batch_losses.loss_F0_rec,
+                        batch_losses.loss_lm,
+                        batch_losses.loss_gen_all,
+                        batch_losses.loss_sty,
+                        batch_losses.loss_diff,
+                        batch_losses.d_loss_slm,
+                        batch_losses.loss_gen_lm,
                     )
                 )
 
                 writer.add_scalar("train/mel_loss", running_loss / log_interval, iters)
-                writer.add_scalar("train/gen_loss", loss_gen_all, iters)
-                writer.add_scalar("train/d_loss", d_loss, iters)
-                writer.add_scalar("train/ce_loss", loss_ce, iters)
-                writer.add_scalar("train/dur_loss", loss_dur, iters)
-                writer.add_scalar("train/slm_loss", loss_lm, iters)
-                writer.add_scalar("train/norm_loss", loss_norm_rec, iters)
-                writer.add_scalar("train/F0_loss", loss_F0_rec, iters)
-                writer.add_scalar("train/sty_loss", loss_sty, iters)
-                writer.add_scalar("train/diff_loss", loss_diff, iters)
-                writer.add_scalar("train/d_loss_slm", d_loss_slm, iters)
-                writer.add_scalar("train/gen_loss_slm", loss_gen_lm, iters)
+                writer.add_scalar("train/gen_loss", batch_losses.loss_gen_all, iters)
+                writer.add_scalar("train/d_loss", batch_losses.d_loss, iters)
+                writer.add_scalar("train/ce_loss", batch_losses.loss_ce, iters)
+                writer.add_scalar("train/dur_loss", batch_losses.loss_dur, iters)
+                writer.add_scalar("train/slm_loss", batch_losses.loss_lm, iters)
+                writer.add_scalar("train/norm_loss", batch_losses.loss_norm_rec, iters)
+                writer.add_scalar("train/F0_loss", batch_losses.loss_F0_rec, iters)
+                writer.add_scalar("train/sty_loss", batch_losses.loss_sty, iters)
+                writer.add_scalar("train/diff_loss", batch_losses.loss_diff, iters)
+                writer.add_scalar("train/d_loss_slm", batch_losses.d_loss_slm, iters)
+                writer.add_scalar("train/gen_loss_slm", batch_losses.loss_gen_lm, iters)
 
                 running_loss = 0
 
@@ -759,7 +885,9 @@ def main(config_path):
 
         with torch.no_grad():
             iters_test = 0
-            for batch_idx, batch in enumerate(val_dataloader):
+            for batch_idx, (batch, shortest, share) in enumerate(
+                micro_batches(val_dataloader)
+            ):
                 optimizer.zero_grad()
 
                 try:
@@ -817,7 +945,9 @@ def main(config_path):
                         d_en, s, input_lengths, s2s_attn_mono, text_mask
                     )
                     # get clips
-                    mel_len = int(mel_input_length.min().item() / 2 - 1)
+                    if shortest is None:
+                        shortest = mel_input_length.min()
+                    mel_len = int(shortest.item() / 2 - 1)
                     en = []
                     gt = []
                     p_en = []
@@ -880,11 +1010,11 @@ def main(config_path):
 
                     loss_F0 = F.l1_loss(F0_real, F0_fake) / 10
 
-                    loss_test += (loss_mel).mean()
-                    loss_align += (loss_dur).mean()
-                    loss_f += (loss_F0).mean()
+                    loss_test += (loss_mel).mean() * share
+                    loss_align += (loss_dur).mean() * share
+                    loss_f += (loss_F0).mean() * share
 
-                    iters_test += 1
+                    iters_test += share
                 except Exception as e:
                     print(f"run into exception", e)
                     traceback.print_exc()
